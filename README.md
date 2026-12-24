@@ -13,8 +13,10 @@ A native pdf viewer for Windows, macOS and Linux (Wayland/X11) with configurable
 - Cli arg for opening pdfs from the terminal
 - Automatic hot-reloading of any viewed pdf (especially useful when writing anything that compiles into pdfs like Latex/Typst/etc.)
 - Text copying in documents
-- Internal links (such as a table of contents)
-- External links (email, websites, etc. copies on click)
+- Internal links (such as a table of contents) with destination coordinates, zoom and page rotation
+- External links (websites and email) opened with the system handler
+- Link jumps recorded in the jumplist (go back with `Alt+Left`)
+- Hover hints for links (`Link: page N` / `Link: <uri>`)
 - Bookmarks
 - Jumplist
 - Optional RPC server to control the viewer from another program
@@ -26,6 +28,35 @@ A native pdf viewer for Windows, macOS and Linux (Wayland/X11) with configurable
 - Search through documents using plain text or regular expressions
 - Read comments and show annotations
 - An overview mode showing many pages in a grid for quick navigation
+
+
+## Link behavior
+
+Following a link (single click in normal mode or via the `Ctrl+L` link labels)
+records the previous view in the jumplist, so `Alt+Left`/`Alt+Right` can move
+back and forth.
+
+- **Internal links** use the destination stored in the PDF:
+  - `XYZ` uses the specified left/top and applies `zoom` when it is positive
+    (100 = 100%); axes or zoom that are not specified keep the current value or
+    centre the target page on that axis.
+  - `Fit`, `FitH`, `FitV`, `FitR` and the `FitB*` variants fit the page or
+    rectangle to the viewport (for `FitB*` the page box is used as an
+    approximation of the content box).
+  - Coordinates are handled in MuPDF page space, including per-page rotation
+    and single-page / double-page layouts. Out-of-range coordinates are clamped
+    to the page; out-of-range pages or invalid rectangles do not navigate and
+    show a short hint instead.
+  - In presentation mode the destination page is centred. Links are not followed
+    while the document overview is open (a hint is shown instead).
+- **External links** are opened only for `http`, `https` and `mailto` URIs.
+  Other schemes (including `file://`) are rejected with a hint and never passed
+  to the system opener. Failure to launch the system opener is reported in the
+  same hint area.
+- Hover hints and rejection messages appear in the top-left corner in normal
+  mode. The default configuration still binds left click to panning (a short
+  click follows a link) and `Ctrl+L` to link labels; presentation mode keeps
+  `MouseLeft` bound to `NextPage`.
 
 ## Configuration
 
