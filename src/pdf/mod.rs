@@ -4,11 +4,12 @@ use crate::{
     app::AppMessage,
     config::MouseAction,
     geometry::{Rect, Vector},
-    pdf::page_layout::PageLayoutKind,
+    pdf::{links::LinkJump, page_layout::PageLayoutKind},
 };
 use serde::{Deserialize, Serialize};
 use strum::EnumString;
 
+pub mod links;
 pub mod page_layout;
 pub mod widget;
 
@@ -215,6 +216,8 @@ pub enum PdfMessage {
     ToggleLinkHitboxes,
     /// Activate link by index
     ActivateLink(usize),
+    /// Apply a resolved internal link jump (the jumplist is recorded in App::update)
+    JumpToLink(LinkJump),
     /// Close/hide link hitboxes
     CloseLinkHitboxes,
     FileChanged,

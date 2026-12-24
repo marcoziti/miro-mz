@@ -35,6 +35,7 @@ use crate::{
     geometry::{Rect, Vector},
     pdf::{
         PdfMessage, SearchMatch, SearchMethod, find_search_matches,
+        links::{self, LinkView},
         page_layout::{PageLayout, PageLayoutKind, PageRotation},
     },
 };
@@ -848,6 +849,42 @@ pub enum MouseInteraction {
     Selecting,
 }
 
+/// Wrapper around the system URI opener so `PdfViewer` can keep `#[derive(Debug)]`.
+pub(crate) struct LinkOpener(Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>);
+
+impl std::fmt::Debug for LinkOpener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LinkOpener(<fn>)")
+    }
+}
+
+impl LinkOpener {
+    #[cfg_attr(test, allow(dead_code))]
+    fn system() -> Self {
+        Self(Box::new(|uri| open::that(uri).map_err(|e| e.to_string())))
+    }
+
+    #[cfg(test)]
+    fn inert() -> Self {
+        Self(Box::new(|_| Ok(())))
+    }
+
+    fn open(&self, uri: &str) -> Result<(), String> {
+        (self.0)(uri)
+    }
+}
+
+fn default_link_opener() -> LinkOpener {
+    #[cfg(test)]
+    {
+        LinkOpener::inert()
+    }
+    #[cfg(not(test))]
+    {
+        LinkOpener::system()
+    }
+}
+
 /// A pixmap is cached by its page number and the zoom level at which it was generated.
 /// Renders a pdf document. Owns all information related to the document.
 #[derive(Debug)]
@@ -901,6 +938,8 @@ pub struct PdfViewer {
     show_link_hitboxes: bool,
     links: Vec<Vec<PageLink>>,
     hovered_link: Option<(usize, usize)>,
+    link_feedback: Option<String>,
+    link_opener: LinkOpener,
 
     show_search_results: bool,
     hovered_search_result: Option<usize>,
@@ -1110,6 +1149,8 @@ impl PdfViewer {
             show_link_hitboxes: false,
             links,
             hovered_link: None,
+            link_feedback: None,
+            link_opener: default_link_opener(),
             show_search_results: false,
             hovered_search_result: None,
             current_search_result: None,
@@ -1190,6 +1231,17 @@ impl PdfViewer {
             PdfMessage::SetLocation(vector, scale) => {
                 self.translation = vector;
                 self.scale = scale;
+            }
+            PdfMessage::JumpToLink(jump) => {
+                if jump.scale.is_finite()
+                    && jump.scale > 0.0
+                    && jump.translation.x.is_finite()
+                    && jump.translation.y.is_finite()
+                {
+                    self.scale = jump.scale;
+                    self.translation = jump.translation;
+                    self.hovered_link = None;
+                }
             }
             PdfMessage::SetLayout(page_layout) => {
                 if page_layout == PageLayoutKind::Overview
@@ -1319,6 +1371,9 @@ impl PdfViewer {
                 if pressed && !self.is_pointer_over_viewport() {
                     return out;
                 }
+                if pressed {
+                    self.link_feedback = None;
+                }
                 if self.comment_popup_hovered {
                     self.cancel_mouse_interaction();
                 } else if pressed {
@@ -1381,7 +1436,9 @@ impl PdfViewer {
                             let dist_sq = (self.mouse_pos - self.mouse_pressed_at).norm_squared();
                             if dist_sq < MIN_CLICK_DISTANCE * MIN_CLICK_DISTANCE {
                                 if let Some((page_idx, link_idx)) = self.hovered_link {
-                                    out = self.activate_link(page_idx, link_idx);
+                                    if let Some(msg) = self.activate_link(page_idx, link_idx) {
+                                        out = iced::Task::done(msg);
+                                    }
                                 } else if let Some(match_idx) = self.hovered_search_result {
                                     if let Some(m) = self.search_matches.get(match_idx) {
                                         let text = self.text_contents[m.start_byte..m.end_byte]
@@ -1436,8 +1493,10 @@ impl PdfViewer {
             PdfMessage::ActivateLink(idx) => {
                 let viewport = *self.viewport.borrow();
                 let visible = self.visible_links(viewport);
-                if let Some(((page_idx, link_idx), _)) = visible.get(idx) {
-                    out = self.activate_link(*page_idx, *link_idx);
+                if let Some(((page_idx, link_idx), _)) = visible.get(idx)
+                    && let Some(msg) = self.activate_link(*page_idx, *link_idx)
+                {
+                    out = iced::Task::done(msg);
                 }
             }
             PdfMessage::CloseLinkHitboxes => {
@@ -2207,38 +2266,65 @@ impl PdfViewer {
             .map(|(comment_idx, _)| *comment_idx);
     }
 
-    fn activate_link(&mut self, page_idx: usize, link_idx: usize) -> iced::Task<PdfMessage> {
-        let Some(link) = self.links.get(page_idx).and_then(|p| p.get(link_idx)) else {
-            return iced::Task::none();
-        };
+    fn activate_link(&mut self, page_idx: usize, link_idx: usize) -> Option<PdfMessage> {
+        let link = self
+            .links
+            .get(page_idx)
+            .and_then(|page| page.get(link_idx))
+            .cloned()?;
 
         self.show_link_hitboxes = false;
 
-        if link.uri.starts_with("http://")
-            || link.uri.starts_with("https://")
-            || link.uri.starts_with("mailto:")
-        {
-            let _ = open::that(&link.uri);
-        } else if let Some(dest) = link.dest {
-            let page_num = dest.loc.page_number as usize;
-            if page_num < self.doc.page_count().unwrap() as usize {
-                return iced::Task::done(PdfMessage::SetPage(page_num));
-            }
-        } else if link.uri.starts_with("#page=")
-            && let Some(page_str) = link.uri.strip_prefix("#page=")
-            && let Ok(page_num) = page_str.parse::<usize>()
-        {
-            if page_num > 0 {
-                return iced::Task::done(PdfMessage::SetPage(page_num - 1));
-            }
-        } else if link.uri.chars().all(|c| c.is_ascii_digit())
-            && let Ok(page_num) = link.uri.parse::<usize>()
-            && page_num > 0
-        {
-            return iced::Task::done(PdfMessage::SetPage(page_num - 1));
-        }
+        let action = {
+            let view = LinkView {
+                page_bounds: &self.page_bounds,
+                layout: &self.layout,
+                scale: self.scale,
+                fractional_scaling: self.fractional_scaling,
+                viewport: *self.viewport.borrow(),
+            };
+            links::plan_link(&link.uri, link.dest, &view)
+        };
 
-        iced::Task::none()
+        match action {
+            links::LinkAction::Jump(jump) => {
+                self.link_feedback = None;
+                Some(PdfMessage::JumpToLink(jump))
+            }
+            links::LinkAction::External { uri } => match self.link_opener.open(&uri) {
+                Ok(()) => {
+                    self.link_feedback = None;
+                    None
+                }
+                Err(e) => {
+                    error!("Failed to open link {uri}: {e}");
+                    self.link_feedback = Some(format!("Failed to open link: {e}"));
+                    None
+                }
+            },
+            links::LinkAction::Rejected { hint, .. } => {
+                self.link_feedback = Some(hint);
+                None
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_link_opener_for_test(
+        &mut self,
+        opener: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        self.link_opener = LinkOpener(Box::new(opener));
+    }
+
+    pub fn link_feedback(&self) -> Option<&str> {
+        self.link_feedback.as_deref()
+    }
+
+    pub fn hovered_link_hint(&self) -> Option<String> {
+        let (page_idx, link_idx) = self.hovered_link?;
+        let link = self.links.get(page_idx)?.get(link_idx)?;
+        Some(links::link_hint(&link.uri, link.dest))
     }
 
     pub fn page_count(&self) -> Result<i32> {
@@ -2269,23 +2355,6 @@ impl PdfViewer {
             self.interface_dark_mode = dark_mode_enabled;
             self.render_cache.borrow_mut().clear();
             self.allocation_cache.borrow_mut().clear();
-        }
-    }
-
-    pub fn is_jumpable_action(&self, msg: &PdfMessage) -> bool {
-        match msg {
-            PdfMessage::ActivateLink(index) => {
-                if let Some(link) = self
-                    .links
-                    .get(self.current_page())
-                    .and_then(|p| p.get(*index))
-                {
-                    link.uri.starts_with("#page=")
-                } else {
-                    false
-                }
-            }
-            _ => false,
         }
     }
 
@@ -2663,6 +2732,7 @@ fn get_pdf_background_color(pdf_dark_mode: bool, show_borders: bool) -> iced::Co
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
     use crate::pdf::find_search_matches;
     use super::*;
 
@@ -3231,6 +3301,395 @@ mod tests {
             viewer.comments.is_empty(),
             "links.pdf should have no comments"
         );
+        Ok(())
+    }
+
+
+    // ---- PDF link navigation tests -------------------------------------------------
+
+    /// Build a viewer for assets/links.pdf with a deterministic 800x600 viewport.
+    fn links_viewer() -> Result<PdfViewer> {
+        let mut viewer = PdfViewer::from_path(PathBuf::from("assets/links.pdf"))?;
+        viewer.set_viewport_for_test(iced::Size::new(800.0, 600.0));
+        Ok(viewer)
+    }
+
+    /// Find a link index on page 0 by predicate.
+    fn find_link_on_page(
+        viewer: &PdfViewer,
+        page_idx: usize,
+        predicate: impl Fn(&PageLink) -> bool,
+    ) -> Option<usize> {
+        viewer
+            .links
+            .get(page_idx)?
+            .iter()
+            .position(|link| predicate(link))
+    }
+
+    /// Map a PDF page point to screen coordinates using the viewer's current layout.
+    fn pdf_point_to_screen(viewer: &PdfViewer, page_idx: usize, point: Vector<f32>) -> Vector<f32> {
+        let viewport = *viewer.viewport.borrow();
+        let rects = viewer
+            .layout
+            .pages_rects(
+                &viewer.page_bounds,
+                -viewer.translation,
+                viewer.scale,
+                viewer.fractional_scaling,
+                viewport,
+            )
+            .unwrap();
+        let page_rect = rects[page_idx];
+        let bounds = viewer.page_bounds[page_idx];
+        let rotation = viewer.layout.rotation(page_idx);
+        let rotated = rotation.pdf_cord_to_rotated_page_coord(point, bounds);
+        let rotated_size = rotation.rotated_size(bounds.size());
+        let scale_x = page_rect.width() / rotated_size.x;
+        let scale_y = page_rect.height() / rotated_size.y;
+        page_rect.x0 + Vector::new(rotated.x * scale_x, rotated.y * scale_y)
+    }
+
+    fn xyz_xy(link: &PageLink) -> Option<(f32, f32)> {
+        match link.dest.map(|d| d.kind) {
+            Some(mupdf::DestinationKind::XYZ {
+                left: Some(x),
+                top: Some(y),
+                ..
+            }) => Some((x, y)),
+            _ => None,
+        }
+    }
+
+    fn xyz_top(link: &PageLink) -> Option<f32> {
+        match link.dest.map(|d| d.kind) {
+            Some(mupdf::DestinationKind::XYZ { top: Some(y), .. }) => Some(y),
+            _ => None,
+        }
+    }
+
+    fn dest_page(link: &PageLink) -> Option<u32> {
+        link.dest.map(|d| d.loc.page_number)
+    }
+
+    #[test]
+    fn links_pdf_destinations_are_reported_in_fitz_space() -> Result<()> {
+        let viewer = links_viewer()?;
+
+        // MuPDF exposes destination coordinates in fitz page space (y down).
+        // pdfinfo reports section-text/conclusion as XYZ y=795 and links-in-tables
+        // as y=650 in PDF user space; page height is 841.89 -> fitz top = H - y.
+        let section_top = viewer.links[0]
+            .iter()
+            .filter(|l| dest_page(l) == Some(1))
+            .filter_map(xyz_top)
+            .find(|top| (46.0..=48.0).contains(top));
+        assert!(
+            section_top.is_some(),
+            "expected page-0 link to page 2 with fitz top ~46.89 (841.89 - 795); got: {:?}",
+            viewer.links[0]
+                .iter()
+                .filter_map(|l| l.dest.map(|d| (d.loc.page_number, d.kind)))
+                .collect::<Vec<_>>()
+        );
+
+        let tables_top = viewer.links[0]
+            .iter()
+            .filter(|l| dest_page(l) == Some(1))
+            .filter_map(xyz_top)
+            .find(|top| (191.0..=193.0).contains(top));
+        assert!(
+            tables_top.is_some(),
+            "expected page-0 link to page 2 with fitz top ~191.89 (841.89 - 650)"
+        );
+
+        let conclusion_top = viewer.links[0]
+            .iter()
+            .filter(|l| dest_page(l) == Some(2))
+            .filter_map(xyz_top)
+            .find(|top| (46.0..=48.0).contains(top));
+        assert!(
+            conclusion_top.is_some(),
+            "expected page-0 link to page 3 with fitz top ~46.89"
+        );
+
+        // External links remain present on page 0.
+        assert!(
+            viewer.links[0]
+                .iter()
+                .any(|l| l.uri.trim_start().starts_with("https://"))
+        );
+        assert!(
+            viewer.links[0]
+                .iter()
+                .any(|l| l.uri.trim_start().starts_with("mailto:"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn activating_named_target_link_jumps_and_maps_destination_to_viewport_origin() -> Result<()> {
+        let mut viewer = links_viewer()?;
+        let link_idx = find_link_on_page(&viewer, 0, |link| {
+            dest_page(link) == Some(1)
+                && xyz_top(link).is_some_and(|top| (46.0..=48.0).contains(&top))
+        })
+        .expect("section-text link on page 0");
+        let (dest_x, dest_y) = xyz_xy(&viewer.links[0][link_idx]).expect("XYZ left/top");
+        let initial_translation = viewer.translation;
+
+        let message = viewer
+            .activate_link(0, link_idx)
+            .expect("internal link should produce a jump message");
+        let PdfMessage::JumpToLink(jump) = message else {
+            panic!("expected JumpToLink, got {message:?}");
+        };
+        assert_eq!(jump.page, 1);
+        assert!((jump.scale - 1.0).abs() < 1e-4, "XYZ zoom null keeps scale");
+        assert_ne!(jump.translation, initial_translation);
+        assert!(viewer.link_feedback().is_none());
+
+        // Apply the returned message synchronously (Tasks are not executed in unit tests).
+        let _ = viewer.update(PdfMessage::JumpToLink(jump));
+        assert_eq!(viewer.current_page(), 1);
+
+        let screen = pdf_point_to_screen(&viewer, 1, Vector::new(dest_x, dest_y));
+        assert!(
+            screen.x.abs() < 0.5 && screen.y.abs() < 0.5,
+            "destination point ({dest_x}, {dest_y}) should map to the viewport top-left, got {screen:?}"
+        );
+
+        // The conclusion link targets page 3 (0-based 2).
+        let conclusion_idx = find_link_on_page(&viewer, 0, |link| {
+            dest_page(link) == Some(2)
+                && xyz_top(link).is_some_and(|top| (46.0..=48.0).contains(&top))
+        })
+        .expect("conclusion link on page 0");
+        let message = viewer
+            .activate_link(0, conclusion_idx)
+            .expect("conclusion link jump");
+        let PdfMessage::JumpToLink(jump) = message else {
+            panic!("expected JumpToLink");
+        };
+        assert_eq!(jump.page, 2);
+        let _ = viewer.update(PdfMessage::JumpToLink(jump));
+        assert_eq!(viewer.current_page(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn visible_link_index_resolves_to_the_expected_target_link() -> Result<()> {
+        let viewer = links_viewer()?;
+        let viewport = *viewer.viewport.borrow();
+        let visible = viewer.visible_links(viewport);
+        let (visible_idx, (page_idx, link_idx)) = visible
+            .iter()
+            .enumerate()
+            .find_map(|(visible_idx, ((page_idx, link_idx), _))| {
+                let link = &viewer.links[*page_idx][*link_idx];
+                (dest_page(link) == Some(1)
+                    && xyz_top(link).is_some_and(|top| (46.0..=48.0).contains(&top)))
+                .then_some((visible_idx, (*page_idx, *link_idx)))
+            })
+            .expect("section-text link should be visible on page 0");
+        assert!(visible_idx < visible.len());
+        assert_eq!(page_idx, 0);
+        // ActivateLink(visible_idx) resolves through visible_links to this (page, link)
+        // pair before calling activate_link (which returns JumpToLink); we assert the
+        // resolution and the resulting jump target directly.
+        let mut viewer = viewer;
+        let message = viewer
+            .activate_link(page_idx, link_idx)
+            .expect("internal link jump");
+        let PdfMessage::JumpToLink(jump) = message else {
+            panic!("expected JumpToLink");
+        };
+        assert_eq!(jump.page, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn external_link_uses_injected_opener_and_failure_sets_feedback() -> Result<()> {
+        let mut viewer = links_viewer()?;
+        let (page_idx, link_idx) = viewer
+            .links
+            .iter()
+            .enumerate()
+            .find_map(|(page_idx, links)| {
+                links
+                    .iter()
+                    .position(|link| link.uri.trim_start().starts_with("https://"))
+                    .map(|link_idx| (page_idx, link_idx))
+            })
+            .expect("an https link exists in links.pdf");
+        let uri = viewer.links[page_idx][link_idx].uri.trim().to_string();
+
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        viewer.set_link_opener_for_test(move |target| {
+            recorded.lock().unwrap().push(target.to_string());
+            Ok(())
+        });
+        assert!(viewer.activate_link(page_idx, link_idx).is_none());
+        assert_eq!(*calls.lock().unwrap(), vec![uri.clone()]);
+        assert!(viewer.link_feedback().is_none());
+
+        let failing_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = failing_calls.clone();
+        viewer.set_link_opener_for_test(move |target| {
+            recorded.lock().unwrap().push(target.to_string());
+            Err("no handler".to_string())
+        });
+        assert!(viewer.activate_link(page_idx, link_idx).is_none());
+        assert_eq!(viewer.link_feedback(), Some("Failed to open link: no handler"));
+        assert_eq!(failing_calls.lock().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_scheme_is_rejected_with_feedback_and_no_opener_call() -> Result<()> {
+        let mut viewer = links_viewer()?;
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        viewer.set_link_opener_for_test(move |target| {
+            recorded.lock().unwrap().push(target.to_string());
+            Ok(())
+        });
+        for uri in ["file:///etc/passwd", "javascript:alert(1)"] {
+            viewer.links[0].push(PageLink {
+                bounds: mupdf::Rect::new(0.0, 0.0, 10.0, 10.0),
+                uri: uri.to_string(),
+                dest: None,
+            });
+            let link_idx = viewer.links[0].len() - 1;
+            let translation = viewer.translation;
+            let scale = viewer.scale;
+            assert!(viewer.activate_link(0, link_idx).is_none());
+            assert_eq!(viewer.translation, translation);
+            assert_eq!(viewer.scale, scale);
+            let scheme = uri.split(':').next().unwrap();
+            assert_eq!(
+                viewer.link_feedback(),
+                Some(format!("Unsupported link scheme: {scheme}").as_str())
+            );
+        }
+        assert!(calls.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn clicking_without_a_link_and_invalid_activation_do_nothing() -> Result<()> {
+        let mut viewer = links_viewer()?;
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        viewer.set_link_opener_for_test(move |target| {
+            recorded.lock().unwrap().push(target.to_string());
+            Ok(())
+        });
+        let translation = viewer.translation;
+        let scale = viewer.scale;
+
+        // (5, 5) is outside the page rect at 800x600 / scale 1 -> no hovered link.
+        let _ = viewer.update(PdfMessage::MouseMoved(Vector::new(5.0, 5.0)));
+        assert!(viewer.hovered_link.is_none());
+        let _ = viewer.update(PdfMessage::MouseAction(MouseAction::Panning, true));
+        let _ = viewer.update(PdfMessage::MouseAction(MouseAction::Panning, false));
+        assert_eq!(viewer.translation, translation);
+        assert_eq!(viewer.scale, scale);
+        assert!(viewer.link_feedback().is_none());
+        assert!(calls.lock().unwrap().is_empty());
+
+        assert!(viewer.activate_link(0, 9999).is_none());
+        assert!(viewer.activate_link(999, 0).is_none());
+        assert_eq!(viewer.translation, translation);
+        assert_eq!(viewer.scale, scale);
+        assert!(viewer.link_feedback().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn hover_hint_feedback_clearing_and_jump_clear_hovered_link() -> Result<()> {
+        let mut viewer = links_viewer()?;
+        let viewport = *viewer.viewport.borrow();
+        let visible = viewer.visible_links(viewport);
+        let ((page_idx, link_idx), rect) = visible
+            .iter()
+            .find(|((page, _), rect)| {
+                *page == 0 && rect.width() > 2.0 && rect.height() > 2.0
+            })
+            .map(|(key, rect)| (*key, *rect))
+            .expect("a visible link on page 0");
+        let center = rect.center();
+        let _ = viewer.update(PdfMessage::MouseMoved(center));
+        assert_eq!(viewer.hovered_link, Some((page_idx, link_idx)));
+        let hint = viewer.hovered_link_hint().expect("hover hint");
+        assert!(hint.starts_with("Link: "), "hint was {hint:?}");
+
+        // Rejected activation sets feedback; pressing the mouse clears it again.
+        viewer.links[0].push(PageLink {
+            bounds: mupdf::Rect::new(0.0, 0.0, 10.0, 10.0),
+            uri: "file:///tmp/x.pdf".to_string(),
+            dest: None,
+        });
+        let file_idx = viewer.links[0].len() - 1;
+        assert!(viewer.activate_link(0, file_idx).is_none());
+        assert_eq!(
+            viewer.link_feedback(),
+            Some("Unsupported link scheme: file")
+        );
+        let _ = viewer.update(PdfMessage::MouseAction(MouseAction::Panning, true));
+        assert!(viewer.link_feedback().is_none());
+        let _ = viewer.update(PdfMessage::MouseAction(MouseAction::Panning, false));
+
+        // A successful jump clears the stale hovered link.
+        let _ = viewer.update(PdfMessage::MouseMoved(center));
+        assert!(viewer.hovered_link.is_some());
+        let jump_link_idx = find_link_on_page(&viewer, 0, |link| {
+            dest_page(link) == Some(1)
+                && xyz_top(link).is_some_and(|top| (46.0..=48.0).contains(&top))
+        })
+        .expect("section-text link");
+        let message = viewer
+            .activate_link(0, jump_link_idx)
+            .expect("jump message");
+        let _ = viewer.update(message);
+        assert!(viewer.hovered_link.is_none());
+        assert!(viewer.link_feedback().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn applying_jump_to_link_sets_state_without_clamping_and_rejects_invalid() -> Result<()> {
+        let mut viewer = links_viewer()?;
+        let _ = viewer.update(PdfMessage::JumpToLink(crate::pdf::links::LinkJump {
+            page: 1,
+            translation: Vector::new(123.0, -456.0),
+            scale: 1.5,
+        }));
+        assert_eq!(viewer.translation, Vector::new(123.0, -456.0));
+        assert_eq!(viewer.scale, 1.5);
+
+        // Scales carried over from the current view are not clamped on apply.
+        let _ = viewer.update(PdfMessage::JumpToLink(crate::pdf::links::LinkJump {
+            page: 1,
+            translation: Vector::new(1.0, 2.0),
+            scale: 30.0,
+        }));
+        assert_eq!(viewer.scale, 30.0);
+
+        let before = (viewer.translation, viewer.scale);
+        for (translation, scale) in [
+            (Vector::new(f64::NAN, 0.0), 1.0),
+            (Vector::new(0.0, 0.0), 0.0),
+            (Vector::new(0.0, f64::INFINITY), -2.0),
+        ] {
+            let _ = viewer.update(PdfMessage::JumpToLink(crate::pdf::links::LinkJump {
+                page: 0,
+                translation,
+                scale,
+            }));
+            assert_eq!((viewer.translation, viewer.scale), before);
+        }
         Ok(())
     }
 }

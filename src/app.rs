@@ -364,21 +364,20 @@ impl App {
                 iced::Task::none()
             }
             AppMessage::PdfMessage(msg) => {
-                if !self.pdfs.is_empty() {
-                    if self.pdfs[self.pdf_idx].is_jumpable_action(&msg) {
-                        self.record_location();
-                        let pdf_msg = self.pdfs[self.pdf_idx]
-                            .update(msg)
-                            .map(AppMessage::PdfMessage);
-                        self.record_location();
-                        pdf_msg
-                    } else {
-                        self.pdfs[self.pdf_idx]
-                            .update(msg)
-                            .map(AppMessage::PdfMessage)
-                    }
-                } else {
+                if self.pdfs.is_empty() {
                     iced::Task::none()
+                } else {
+                    let jumpable = matches!(&msg, PdfMessage::JumpToLink(_));
+                    if jumpable {
+                        self.record_location();
+                    }
+                    let task = self.pdfs[self.pdf_idx]
+                        .update(msg)
+                        .map(AppMessage::PdfMessage);
+                    if jumpable {
+                        self.record_location();
+                    }
+                    task
                 }
             }
             AppMessage::Move(direction) => {
@@ -955,6 +954,10 @@ impl App {
                             .map(AppMessage::PdfMessage)
                     };
                     let tabs = self.create_tabs();
+                    let link_hint = self.pdfs.get(self.pdf_idx).and_then(|pdf| {
+                        pdf.hovered_link_hint()
+                            .or_else(|| pdf.link_feedback().map(str::to_string))
+                    });
                     match config.binding_mode {
                         BindingMode::Normal => {
                             let mut stack_children: Vec<Element<'_, AppMessage>> = vec![
@@ -966,6 +969,36 @@ impl App {
                                     .padding(8.0)
                                     .into(),
                             ];
+                            if let Some(hint) = link_hint {
+                                stack_children.push(
+                                    container(
+                                        container(widget::text(hint).size(13.0))
+                                            .padding(Padding::default().top(4.0).bottom(4.0).left(8.0).right(8.0))
+                                            .style(|theme: &Theme| widget::container::Style {
+                                                background: Some(
+                                                    theme
+                                                        .extended_palette()
+                                                        .background
+                                                        .weak
+                                                        .color
+                                                        .into(),
+                                                ),
+                                                border: Border {
+                                                    color: theme.extended_palette().primary.base.color,
+                                                    width: 1.0,
+                                                    radius: Radius::from(6.0),
+                                                },
+                                                ..Default::default()
+                                            }),
+                                    )
+                                    .align_x(alignment::Horizontal::Left)
+                                    .align_y(alignment::Vertical::Top)
+                                    .width(Length::Fill)
+                                    .height(Length::Fill)
+                                    .padding(8.0)
+                                    .into(),
+                                );
+                            }
                             if self.search_open {
                                 stack_children.push(
                                     container(self.search_view())
@@ -1409,5 +1442,145 @@ fn iced_to_config_mouse_button(button: iced::mouse::Button) -> Option<MouseButto
         iced::mouse::Button::Back => Some(MouseButton::Back),
         iced::mouse::Button::Forward => Some(MouseButton::Forward),
         iced::mouse::Button::Other(_) => None,
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        geometry::Vector,
+        jumplist::JumpLocation,
+        pdf::links::LinkJump,
+    };
+
+    fn open_app_with_links_pdf() -> App {
+        let mut app = App::new(BookmarkStore::default(), RecentFiles::default());
+        // `open_pdf` pushes the viewer synchronously; its returned task only updates UI state.
+        let _ = app.open_pdf(PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/links.pdf"
+        )));
+        assert_eq!(app.pdfs.len(), 1);
+        app
+    }
+
+    fn location_of(app: &App) -> JumpLocation {
+        JumpLocation {
+            pdf_path: app.pdfs[0].path.clone(),
+            translation: app.pdfs[0].translation,
+            scale: app.pdfs[0].scale,
+        }
+    }
+
+    fn apply_jump(app: &mut App, target: LinkJump) {
+        let _ = app.update(AppMessage::PdfMessage(PdfMessage::JumpToLink(target)));
+    }
+
+    fn restore(app: &mut App, location: JumpLocation) {
+        let _ = app.update(AppMessage::JumpTo(location));
+    }
+
+    #[test]
+    fn link_jump_records_before_and_after_and_back_restores_view() {
+        let mut app = open_app_with_links_pdf();
+        let initial = location_of(&app);
+        assert!(app.jumplist.is_empty());
+
+        let target = LinkJump {
+            page: 1,
+            translation: Vector::new(12.5, -640.0),
+            scale: 1.5,
+        };
+        apply_jump(&mut app, target.clone());
+
+        assert_eq!(app.pdfs[0].translation, target.translation);
+        assert_eq!(app.pdfs[0].scale, target.scale);
+        assert_eq!(app.jumplist.len(), 2);
+        assert_eq!(app.jumplist.current_index, 1);
+        assert_eq!(app.jumplist.entries[0].translation, initial.translation);
+        assert_eq!(app.jumplist.entries[0].scale, initial.scale);
+        assert_eq!(app.jumplist.entries[0].pdf_path, initial.pdf_path);
+        assert_eq!(app.jumplist.entries[1].translation, target.translation);
+        assert_eq!(app.jumplist.entries[1].scale, target.scale);
+
+        // Alt+Left (JumpBack) returns to the recorded pre-jump location; JumpBack itself
+        // only changes the index and emits JumpTo, which we apply synchronously here.
+        let back = app.jumplist.jump_back().unwrap().clone();
+        assert_eq!(back.translation, initial.translation);
+        assert_eq!(back.scale, initial.scale);
+        restore(&mut app, back);
+        assert_eq!(app.pdfs[0].translation, initial.translation);
+        assert_eq!(app.pdfs[0].scale, initial.scale);
+
+        // Alt+Right (JumpForward) goes back to the link target.
+        let forward = app.jumplist.jump_forward().unwrap().clone();
+        assert_eq!(forward.translation, target.translation);
+        assert_eq!(forward.scale, target.scale);
+        restore(&mut app, forward);
+        assert_eq!(app.pdfs[0].translation, target.translation);
+        assert_eq!(app.pdfs[0].scale, target.scale);
+    }
+
+    #[test]
+    fn jumplist_forward_history_truncates_after_back_and_new_jump() {
+        let mut app = open_app_with_links_pdf();
+        let a = location_of(&app);
+        let b = LinkJump {
+            page: 1,
+            translation: Vector::new(10.0, -500.0),
+            scale: 1.0,
+        };
+        let c = LinkJump {
+            page: 2,
+            translation: Vector::new(20.0, -700.0),
+            scale: 2.0,
+        };
+        apply_jump(&mut app, b.clone());
+        apply_jump(&mut app, c.clone());
+        assert_eq!(app.jumplist.len(), 3);
+        assert_eq!(app.jumplist.current_index, 2);
+
+        let back = app.jumplist.jump_back().unwrap().clone();
+        assert_eq!(back.translation, b.translation);
+        assert_eq!(back.scale, b.scale);
+        restore(&mut app, back);
+
+        // A new jump after "back" must drop the forward entry C.
+        let d = LinkJump {
+            page: 1,
+            translation: Vector::new(30.0, -800.0),
+            scale: 1.0,
+        };
+        apply_jump(&mut app, d.clone());
+        assert_eq!(app.jumplist.len(), 3);
+        assert_eq!(app.jumplist.current_index, 2);
+        assert_eq!(app.jumplist.entries[0].translation, a.translation);
+        assert_eq!(app.jumplist.entries[1].translation, b.translation);
+        assert_eq!(app.jumplist.entries[1].scale, b.scale);
+        assert_eq!(app.jumplist.entries[2].translation, d.translation);
+        assert_eq!(app.jumplist.entries[2].scale, d.scale);
+        let previous = app.jumplist.jump_back().unwrap().clone();
+        assert_eq!(previous.translation, b.translation);
+        assert_eq!(previous.scale, b.scale);
+    }
+
+    #[test]
+    fn repeated_jump_to_same_location_does_not_grow_jumplist() {
+        let mut app = open_app_with_links_pdf();
+        let target = LinkJump {
+            page: 1,
+            translation: Vector::new(10.0, -500.0),
+            scale: 1.0,
+        };
+        apply_jump(&mut app, target.clone());
+        assert_eq!(app.jumplist.len(), 2);
+
+        apply_jump(&mut app, target.clone());
+        assert_eq!(app.jumplist.len(), 2);
+        assert_eq!(app.jumplist.current_index, 1);
+        assert_eq!(app.pdfs[0].translation, target.translation);
+        assert_eq!(app.pdfs[0].scale, target.scale);
     }
 }

@@ -178,7 +178,7 @@ impl PageLayout {
     /// of (0,0) should result in the first page row being centered on the screen. Scale is applied
     /// after translation with respect to the center of the screen. Thus zooming doesn't move the
     /// doucment.
-    fn pages_rects_f64(
+    pub(crate) fn pages_rects_f64(
         &self,
         page_bounds: &[Rect<f32>],
         translation: Vector<f64>, // In document space
